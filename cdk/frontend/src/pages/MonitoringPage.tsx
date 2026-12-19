@@ -18,6 +18,7 @@ import {
   SyncOutlined,
 } from '@ant-design/icons';
 import { listBookings, updateBooking, cancelBooking } from '../api/client';
+import { formatRegionGroups } from '../types';
 import type { Booking, BookingStatus } from '../types';
 
 const { Title, Text } = Typography;
@@ -151,7 +152,7 @@ const MonitoringPage: React.FC = () => {
         >
           <Space direction="vertical" style={{ width: '100%' }}>
             <Text type="secondary">
-              机型: {booking.instanceType} | 区域: {booking.region || '-'} | AZ: {booking.az || '-'}
+              机型: {booking.instanceType} | 所选大区: {formatRegionGroups(booking.regionGroups)} | 区域: {booking.region || '-'} | AZ: {booking.az || '-'}
             </Text>
 
             {booking.status === 'ready' && endpoint && (

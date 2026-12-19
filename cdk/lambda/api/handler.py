@@ -68,6 +68,21 @@ DEFAULT_PLAN_MODEL = "deepseek-ai/DeepSeek-V4-Flash"
 # Maximum accepted compose content size (512 KB).
 MAX_COMPOSE_BYTES = 512 * 1024
 
+# Region groups a booking may target, "group=r1,r2;group=r3". Must match the
+# capacity poller's REGION_GROUPS (both are set from the CDK stack).
+REGION_GROUPS = {}
+for _entry in os.environ.get(
+    "REGION_GROUPS",
+    "us=us-east-1,us-east-2,us-west-2;"
+    "ap=ap-northeast-1,ap-northeast-2,ap-south-1;"
+    "eu=eu-west-2,eu-north-1,eu-west-3",
+).split(";"):
+    if "=" in _entry:
+        _name, _regions = _entry.split("=", 1)
+        REGION_GROUPS[_name.strip()] = [r.strip() for r in _regions.split(",") if r.strip()]
+# Group used when a request omits regionGroups (the pre-region-group behaviour).
+DEFAULT_REGION_GROUPS = ["us"]
+
 dynamodb = boto3.resource("dynamodb")
 
 
@@ -127,6 +142,26 @@ def _invoke_deployer(instance_id: str, booking_id: str) -> None:
 # ─── Booking Handlers ───────────────────────────────────────────────────────
 
 
+def _parse_region_groups(value):
+    """Validate the optional regionGroups request field.
+
+    Returns (groups, None) on success or (None, error message). A missing field
+    means the default us group; when present it must be a non-empty list of
+    known group names. Duplicates are dropped, first-seen order is kept.
+    """
+    if value is None:
+        return list(DEFAULT_REGION_GROUPS), None
+    if not isinstance(value, list) or not value:
+        return None, "regionGroups must be a non-empty array"
+    groups = []
+    for item in value:
+        if not isinstance(item, str) or item not in REGION_GROUPS:
+            return None, f"Invalid region group: {item!r}"
+        if item not in groups:
+            groups.append(item)
+    return groups, None
+
+
 def create_booking(body: dict) -> dict:
     """Create a new booking request.
 
@@ -135,6 +170,13 @@ def create_booking(body: dict) -> dict:
     """
     deployment_plan_id = body.get("deploymentPlan", "")
     confirm_override = body.get("confirmOverride", False)
+
+    region_groups, error = _parse_region_groups(body.get("regionGroups"))
+    if error:
+        return _response(400, {
+            "error": error,
+            "allowedRegionGroups": list(REGION_GROUPS),
+        })
 
     # Validate deployment plan
     plan = get_plan(deployment_plan_id)
@@ -237,6 +279,7 @@ def create_booking(body: dict) -> dict:
             instanceId=reuse_instance_id,
             region=reuse_region,
             az=reuse_az,
+            regionGroups=region_groups,
         )
     else:
         booking = Booking(
@@ -244,6 +287,7 @@ def create_booking(body: dict) -> dict:
             deploymentPlan=deployment_plan_id,
             status=BookingStatus.POLLING.value,
             whitelistIps=body.get("whitelistIps", []),
+            regionGroups=region_groups,
         )
 
     table.put_item(Item=booking.to_dict())
@@ -503,7 +547,8 @@ def get_status() -> dict:
         "activeBookings": len(active_bookings),
         "bookings": active_bookings,
         "deploymentPlans": plans,
-        "regions": ["us-east-1", "us-east-2", "us-west-2"],
+        "regions": [r for regions in REGION_GROUPS.values() for r in regions],
+        "regionGroups": REGION_GROUPS,
     })
 
 
@@ -520,6 +565,65 @@ def _slugify_plan_id(name: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", name.lower())
     slug = re.sub(r"-+", "-", slug).strip("-")
     return slug
+
+
+def extract_model_from_compose(compose_content: str):
+    """Derive the HuggingFace model repo id referenced by a compose file.
+
+    The compose YAML pins the model weights to an absolute path of the form
+    ``/opt/dlami/nvme/models/<slug>`` where ``<slug>`` is the HF repo id with
+    ``/`` replaced by ``__``. This path appears in several writings across the
+    real compose files:
+
+      * SGLang: ``--model-path /opt/dlami/nvme/models/<slug>``
+      * vLLM:   ``--model /opt/dlami/nvme/models/<slug>``
+      * shell:  ``MODEL=/opt/dlami/nvme/models/<slug>``
+
+    This helper is a pure text/regex scan (no PyYAML, no boto3) so it works on
+    the plain-asset Lambda runtime and is trivially unit testable. It mirrors
+    the no-PyYAML approach used by ``_fallback_has_services_mapping``.
+
+    Conflict/consistency policy:
+      * zero paths found            -> return ``None`` (callers fall back)
+      * exactly one distinct slug   -> return its repo id
+      * the SAME slug repeated N x  -> normal case, resolve to one repo id
+      * multiple DIFFERENT slugs    -> return the FIRST one encountered and log
+                                       a warning listing the ignored slugs; do
+                                       not raise
+
+    Slug -> repo id conversion replaces ONLY the FIRST ``__`` with ``/`` (the
+    org/name separator); the name part may itself contain ``__`` and is left
+    intact.
+    """
+    if not compose_content:
+        return None
+
+    # Capture the first path component after ``models/`` and stop at any
+    # whitespace, quote or backslash so trailing path segments / flags are
+    # excluded.
+    matches = re.findall(
+        r"/opt/dlami/nvme/models/([^\s'\"\\/]+)", compose_content
+    )
+    if not matches:
+        return None
+
+    # Preserve first-seen order while collecting distinct slugs.
+    distinct = []
+    for slug in matches:
+        if slug not in distinct:
+            distinct.append(slug)
+
+    first_slug = distinct[0]
+    if len(distinct) > 1:
+        logger.warning(
+            "compose references multiple model paths %s; using the first (%s) "
+            "and ignoring the rest",
+            distinct,
+            first_slug,
+        )
+
+    # Replace only the FIRST '__' with '/' to recover the org/name repo id.
+    return first_slug.replace("__", "/", 1)
 
 
 def _fallback_has_services_mapping(content: str) -> bool:
@@ -672,7 +776,16 @@ def create_deployment_plan(body: dict) -> dict:
     # data migration.
     recipe = (body.get("recipe") or DEFAULT_PLAN_RECIPE).strip() or DEFAULT_PLAN_RECIPE
     description = (body.get("description") or "").strip()
-    model_name = (body.get("modelName") or DEFAULT_PLAN_MODEL).strip() or DEFAULT_PLAN_MODEL
+    # Prefer the model pinned in the compose content itself: the deployer
+    # downloads weights to the exact path the compose file references, so the
+    # stored modelName must match it for the UI to reflect what is deployed.
+    # Fall back to the request modelName (optional) / default only when the
+    # compose file does not pin a model path.
+    derived_model = extract_model_from_compose(compose_content)
+    if derived_model:
+        model_name = derived_model
+    else:
+        model_name = (body.get("modelName") or DEFAULT_PLAN_MODEL).strip() or DEFAULT_PLAN_MODEL
 
     # Write compose content to S3
     if not COMPOSE_BUCKET:

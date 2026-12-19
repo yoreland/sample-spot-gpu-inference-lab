@@ -14,6 +14,18 @@ import * as targets from 'aws-cdk-lib/aws-events-targets';
 import * as path from 'path';
 import { Construct } from 'constructs';
 
+// Region groups a booking can target. Only regions enabled in the account that
+// offer p6-b300 / p5en / p6-b200 in at least one AZ are listed.
+export const REGION_GROUPS: Record<string, string[]> = {
+  us: ['us-east-1', 'us-east-2', 'us-west-2'],
+  ap: ['ap-northeast-1', 'ap-northeast-2', 'ap-south-1'],
+  eu: ['eu-west-2', 'eu-north-1', 'eu-west-3'],
+};
+const REGION_GROUPS_ENV = Object.entries(REGION_GROUPS)
+  .map(([group, regions]) => `${group}=${regions.join(',')}`)
+  .join(';');
+const ALL_REGIONS = Object.values(REGION_GROUPS).flat().join(',');
+
 export class TpotBookingStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
     super(scope, id, props);
@@ -284,6 +296,7 @@ def generate_policy(principal_id, effect, resource):
         NOTIFICATION_TOPIC_ARN: notificationTopic.topicArn,
         COMPOSE_BUCKET: composeBucket.bucketName,
         DEPLOYMENT_PLAN_TABLE: deploymentPlanTable.tableName,
+        REGION_GROUPS: REGION_GROUPS_ENV,
       },
     });
 
@@ -397,6 +410,10 @@ def generate_policy(principal_id, effect, resource):
         'ec2:DescribeSecurityGroups',
         'ec2:DescribeSubnets',
         'ec2:DescribeImages',
+        // AZ discovery and creating the no-ingress SG in new regions
+        'ec2:DescribeInstanceTypeOfferings',
+        'ec2:DescribeVpcs',
+        'ec2:CreateSecurityGroup',
       ],
       resources: ['*'],
     }));
@@ -465,7 +482,9 @@ def generate_policy(principal_id, effect, resource):
         NOTIFICATION_CONFIG_TABLE: notificationConfigTable.tableName,
         INSTANCE_PROFILE: 'tpot-bench-ec2-profile',
         SECURITY_GROUP: 'tpot-bench-noingress-sg',
-        REGIONS: 'us-east-1,us-east-2,us-west-2',
+        // Legacy bookings without regionGroups keep polling these regions.
+        REGIONS: REGION_GROUPS.us.join(','),
+        REGION_GROUPS: REGION_GROUPS_ENV,
         DEPLOYER_FUNCTION_NAME: deployer.functionName,
       },
     });
@@ -533,7 +552,8 @@ def generate_policy(principal_id, effect, resource):
       environment: {
         BOOKING_TABLE: bookingTable.tableName,
         NOTIFICATION_CONFIG_TABLE: notificationConfigTable.tableName,
-        REGIONS: 'us-east-1,us-east-2,us-west-2',
+        // Must cover every region a booking can launch in.
+        REGIONS: ALL_REGIONS,
       },
     });
 

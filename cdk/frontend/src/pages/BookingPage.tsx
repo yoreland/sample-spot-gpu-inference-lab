@@ -1,20 +1,45 @@
-import React, { useState, useEffect } from 'react';
-import { Card, Select, Button, Modal, message, Typography, Space, Descriptions } from 'antd';
+import React, { useState, useEffect, useCallback } from 'react';
+import {
+  Card, Select, Button, Modal, message, Typography, Space, Descriptions, Checkbox, Table, Tag,
+} from 'antd';
 import { ThunderboltOutlined } from '@ant-design/icons';
-import { getStatus, createBooking } from '../api/client';
-import type { DeploymentPlan, ConflictResponse } from '../types';
+import { getStatus, createBooking, listBookings } from '../api/client';
+import { REGION_GROUP_LABELS, formatRegionGroups } from '../types';
+import type { Booking, DeploymentPlan, ConflictResponse, RegionGroup } from '../types';
 
 const { Title, Text } = Typography;
+
+// Default keeps the pre-region-group behaviour: poll the us regions only.
+const DEFAULT_REGION_GROUPS: RegionGroup[] = ['us'];
+
+const REGION_GROUP_OPTIONS = (Object.keys(REGION_GROUP_LABELS) as RegionGroup[]).map((g) => ({
+  value: g,
+  label: REGION_GROUP_LABELS[g],
+}));
 
 const BookingPage: React.FC = () => {
   const [plans, setPlans] = useState<DeploymentPlan[]>([]);
   const [selectedPlan, setSelectedPlan] = useState<string | undefined>();
+  const [regionGroups, setRegionGroups] = useState<RegionGroup[]>(DEFAULT_REGION_GROUPS);
   const [loading, setLoading] = useState(false);
   const [conflictData, setConflictData] = useState<ConflictResponse | null>(null);
+  const [bookings, setBookings] = useState<Booking[]>([]);
+
+  const loadBookings = useCallback(async () => {
+    try {
+      const all = await listBookings();
+      setBookings(all.filter((b) => !['terminated', 'failed'].includes(b.status)));
+    } catch (err) {
+      console.error(err);
+    }
+  }, []);
 
   useEffect(() => {
     loadPlans();
-  }, []);
+    loadBookings();
+    const interval = setInterval(loadBookings, 10000);
+    return () => clearInterval(interval);
+  }, [loadBookings]);
 
   const loadPlans = async () => {
     try {
@@ -31,13 +56,18 @@ const BookingPage: React.FC = () => {
       message.warning('请选择部署方案');
       return;
     }
+    if (regionGroups.length === 0) {
+      message.warning('请至少选择一个大区');
+      return;
+    }
 
     setLoading(true);
     try {
-      await createBooking(selectedPlan, confirmOverride);
+      await createBooking(selectedPlan, regionGroups, confirmOverride);
       message.success('预约创建成功，开始查找资源...');
       setSelectedPlan(undefined);
       setConflictData(null);
+      loadBookings();
     } catch (err: unknown) {
       const error = err as Error & { data?: ConflictResponse };
       if (error.message === 'Conflict' && error.data) {
@@ -81,6 +111,21 @@ const BookingPage: React.FC = () => {
               size="large"
             />
           </div>
+          <div>
+            <Text strong>启动大区（可多选，只在所选大区里抢机器）：</Text>
+            <div style={{ marginTop: 8 }}>
+              <Checkbox.Group
+                options={REGION_GROUP_OPTIONS}
+                value={regionGroups}
+                onChange={(vals) => setRegionGroups(vals as RegionGroup[])}
+              />
+            </div>
+            {regionGroups.length === 0 && (
+              <Text type="danger" style={{ display: 'block', marginTop: 4 }}>
+                请至少选择一个大区
+              </Text>
+            )}
+          </div>
           <Button
             type="primary"
             size="large"
@@ -93,6 +138,57 @@ const BookingPage: React.FC = () => {
             一键预约
           </Button>
         </Space>
+      </Card>
+
+      <Card
+        style={{ marginTop: 24, borderRadius: 8 }}
+        styles={{ header: { borderBottom: '2px solid #ff9900' } }}
+        title="进行中的预约"
+      >
+        <Table<Booking>
+          rowKey="bookingId"
+          size="small"
+          dataSource={bookings}
+          pagination={false}
+          locale={{ emptyText: '暂无进行中的预约' }}
+          columns={[
+            {
+              title: '部署方案',
+              key: 'plan',
+              render: (_, b) => b.deploymentPlanName || b.deploymentPlan || '-',
+            },
+            { title: '机型', dataIndex: 'instanceType', key: 'instanceType' },
+            {
+              title: '状态',
+              dataIndex: 'status',
+              key: 'status',
+              render: (s: string) => <Tag>{s}</Tag>,
+            },
+            {
+              title: '所选大区',
+              key: 'regionGroups',
+              render: (_, b) => formatRegionGroups(b.regionGroups),
+            },
+            {
+              title: 'Region',
+              dataIndex: 'region',
+              key: 'region',
+              render: (r?: string) => r || '-',
+            },
+            {
+              title: 'AZ',
+              dataIndex: 'az',
+              key: 'az',
+              render: (az?: string) => az || '-',
+            },
+            {
+              title: '创建时间',
+              dataIndex: 'createdAt',
+              key: 'createdAt',
+              render: (t: string) => (t ? new Date(t).toLocaleString('zh-CN') : '-'),
+            },
+          ]}
+        />
       </Card>
 
       <Modal
