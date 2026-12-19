@@ -129,4 +129,21 @@ describe('TpotBookingStack', () => {
       InstanceProfileName: 'tpot-bench-ec2-profile',
     });
   });
+
+  test('orphan cleaner covers every region a booking can launch in', () => {
+    const fns = template.findResources('AWS::Lambda::Function');
+    const env = (name: string) =>
+      (Object.values(fns).find((f: any) => f.Properties.FunctionName === name) as any)
+        .Properties.Environment.Variables;
+    const poller = env('tpot-booking-capacity-poller');
+    const cleanerRegions = env('tpot-booking-orphan-cleaner').REGIONS.split(',');
+    const groupRegions = (poller.REGION_GROUPS as string)
+      .split(';')
+      .flatMap((g) => g.split('=')[1].split(','));
+    expect(groupRegions).toEqual(expect.arrayContaining(['ap-northeast-1', 'eu-west-2']));
+    for (const r of groupRegions) expect(cleanerRegions).toContain(r);
+    // Legacy bookings (no regionGroups) keep the original us regions.
+    expect(poller.REGIONS).toBe('us-east-1,us-east-2,us-west-2');
+    expect(env('tpot-booking-api-handler').REGION_GROUPS).toBe(poller.REGION_GROUPS);
+  });
 });

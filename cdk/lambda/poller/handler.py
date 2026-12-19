@@ -15,6 +15,7 @@ is too slow for B300 capacity windows < 20s).
 import json
 import logging
 import os
+import time
 import uuid
 from datetime import datetime, timezone
 
@@ -32,7 +33,18 @@ BOOKING_TABLE = os.environ.get("BOOKING_TABLE", "TpotBookingTable")
 NOTIFICATION_TOPIC_ARN = os.environ.get("NOTIFICATION_TOPIC_ARN", "")
 INSTANCE_PROFILE = os.environ.get("INSTANCE_PROFILE", "tpot-bench-ec2-profile")
 SECURITY_GROUP_NAME = os.environ.get("SECURITY_GROUP", "tpot-bench-noingress-sg")
+# Regions polled for legacy bookings that carry no regionGroups field.
 REGIONS = os.environ.get("REGIONS", "us-east-1,us-east-2,us-west-2").split(",")
+# Region groups a booking can select, "group=r1,r2;group=r3,...".
+REGION_GROUPS_RAW = os.environ.get(
+    "REGION_GROUPS",
+    "us=us-east-1,us-east-2,us-west-2;"
+    "ap=ap-northeast-1,ap-northeast-2,ap-south-1;"
+    "eu=eu-west-2,eu-north-1,eu-west-3",
+)
+SECURITY_GROUP_DESCRIPTION = "TPOT benchmark: no ingress, SSM-only access"
+# How long discovered AZ offerings / default subnets stay cached per container.
+DISCOVERY_TTL_SECONDS = 3600
 DEPLOYER_FUNCTION_NAME = os.environ.get("DEPLOYER_FUNCTION_NAME", "tpot-booking-deployer")
 
 DLAMI_SSM_PARAM = (
@@ -79,7 +91,9 @@ MAX_PRICES = {
     "p6-b200.48xlarge": "60",
 }
 
-# AZs to try per region per instance type
+# Static fallback of AZs to try per region per instance type. The poller
+# discovers AZs with DescribeInstanceTypeOfferings and only falls back to this
+# table when that call fails.
 INSTANCE_AZS = {
     "p5en.48xlarge": {
         "us-east-1": ["us-east-1a", "us-east-1c"],
@@ -110,17 +124,155 @@ def _get_ami(ssm_client) -> str:
         return ""
 
 
-def _get_security_group(ec2_client) -> str:
-    """Look up security group by name."""
+def _parse_region_groups(raw: str) -> dict:
+    """Parse "us=us-east-1,us-east-2;ap=ap-northeast-1" into an ordered dict."""
+    groups = {}
+    for entry in raw.split(";"):
+        if "=" not in entry:
+            continue
+        name, regions = entry.split("=", 1)
+        regions = [r.strip() for r in regions.split(",") if r.strip()]
+        if name.strip() and regions:
+            groups[name.strip()] = regions
+    return groups
+
+
+REGION_GROUPS = _parse_region_groups(REGION_GROUPS_RAW)
+
+
+def _regions_for_booking(booking: dict) -> list:
+    """Regions to poll for a booking, in group order.
+
+    Bookings created before region groups existed have no regionGroups field
+    and keep polling the legacy REGIONS list.
+    """
+    groups = booking.get("regionGroups") or []
+    if not groups:
+        return list(REGIONS)
+    regions = []
+    for group in groups:
+        for region in REGION_GROUPS.get(group, []):
+            if region not in regions:
+                regions.append(region)
+    return regions
+
+
+# (region, instance_type) -> (expires_at, [az, ...])
+_AZ_CACHE = {}
+# az -> (expires_at, subnet_id or "")
+_SUBNET_CACHE = {}
+
+
+def _get_azs(ec2_client, region: str, instance_type: str) -> list:
+    """AZs in a region that offer the instance type (cached).
+
+    Falls back to the static INSTANCE_AZS table if the API call fails.
+    """
+    key = (region, instance_type)
+    cached = _AZ_CACHE.get(key)
+    if cached and cached[0] > time.time():
+        return cached[1]
     try:
-        resp = ec2_client.describe_security_groups(
-            Filters=[{"Name": "group-name", "Values": [SECURITY_GROUP_NAME]}]
+        resp = ec2_client.describe_instance_type_offerings(
+            LocationType="availability-zone",
+            Filters=[{"Name": "instance-type", "Values": [instance_type]}],
         )
-        if resp["SecurityGroups"]:
-            return resp["SecurityGroups"][0]["GroupId"]
+        azs = sorted(o["Location"] for o in resp.get("InstanceTypeOfferings", []))
     except ClientError as e:
-        logger.error("Error looking up SG: %s", e)
+        logger.warning(
+            "DescribeInstanceTypeOfferings failed in %s for %s: %s; using static table",
+            region, instance_type, e,
+        )
+        return INSTANCE_AZS.get(instance_type, {}).get(region, [])
+    _AZ_CACHE[key] = (time.time() + DISCOVERY_TTL_SECONDS, azs)
+    return azs
+
+
+def _get_subnet(ec2_client, az: str) -> str:
+    """Subnet for an AZ: SUBNET_MAP first, else the default-VPC default subnet."""
+    if az in SUBNET_MAP:
+        return SUBNET_MAP[az]
+    cached = _SUBNET_CACHE.get(az)
+    if cached and cached[0] > time.time():
+        return cached[1]
+    subnet = ""
+    try:
+        resp = ec2_client.describe_subnets(
+            Filters=[
+                {"Name": "availability-zone", "Values": [az]},
+                {"Name": "default-for-az", "Values": ["true"]},
+            ]
+        )
+        if resp.get("Subnets"):
+            subnet = resp["Subnets"][0]["SubnetId"]
+    except ClientError as e:
+        logger.warning("Error looking up default subnet in %s: %s", az, e)
+        return ""
+    if not subnet:
+        logger.warning("No default subnet in %s, skipping this AZ", az)
+    _SUBNET_CACHE[az] = (time.time() + DISCOVERY_TTL_SECONDS, subnet)
+    return subnet
+
+
+def _find_security_group(ec2_client) -> str:
+    resp = ec2_client.describe_security_groups(
+        Filters=[{"Name": "group-name", "Values": [SECURITY_GROUP_NAME]}]
+    )
+    if resp["SecurityGroups"]:
+        return resp["SecurityGroups"][0]["GroupId"]
     return ""
+
+
+def _get_security_group(ec2_client) -> str:
+    """Look up the no-ingress security group by name, creating it if missing.
+
+    A created group matches the hand-made us-region ones: default VPC, no
+    ingress rules, the default allow-all egress, tagged Project=tpot-benchmark.
+    Per-instance whitelist groups are still managed separately by the API and
+    deployer Lambdas.
+    """
+    try:
+        sg = _find_security_group(ec2_client)
+        if sg:
+            return sg
+        vpcs = ec2_client.describe_vpcs(
+            Filters=[{"Name": "is-default", "Values": ["true"]}]
+        ).get("Vpcs", [])
+        if not vpcs:
+            logger.warning("No default VPC, cannot create %s", SECURITY_GROUP_NAME)
+            return ""
+        try:
+            resp = ec2_client.create_security_group(
+                GroupName=SECURITY_GROUP_NAME,
+                Description=SECURITY_GROUP_DESCRIPTION,
+                VpcId=vpcs[0]["VpcId"],
+                TagSpecifications=[{
+                    "ResourceType": "security-group",
+                    "Tags": [{"Key": "Project", "Value": PROJECT_TAG}],
+                }],
+            )
+        except ClientError as e:
+            if e.response["Error"]["Code"] == "InvalidGroup.Duplicate":
+                # A concurrent invocation created it first.
+                return _find_security_group(ec2_client)
+            raise
+        logger.info("Created security group %s (%s)", SECURITY_GROUP_NAME, resp["GroupId"])
+        return resp["GroupId"]
+    except ClientError as e:
+        logger.error("Error looking up/creating SG: %s", e)
+    return ""
+
+
+def _ensure_security_groups() -> dict:
+    """Make sure the no-ingress SG exists in every region of every group."""
+    result = {}
+    for regions in REGION_GROUPS.values():
+        for region in regions:
+            if region not in result:
+                result[region] = _get_security_group(
+                    boto3.client("ec2", region_name=region)
+                )
+    return result
 
 
 def _generate_run_id() -> str:
@@ -317,6 +469,10 @@ def handler(event, context):
     """Main entry point. Polls for bookings in 'polling' state and tries to launch."""
     logger.info("Capacity poller invoked. Event: %s", json.dumps(event, default=str))
 
+    if isinstance(event, dict) and event.get("action") == "ensure_security_groups":
+        sgs = _ensure_security_groups()
+        return {"statusCode": 200, "body": json.dumps({"securityGroups": sgs})}
+
     dynamodb = boto3.resource("dynamodb")
     table = dynamodb.Table(BOOKING_TABLE)
 
@@ -349,16 +505,14 @@ def handler(event, context):
             deployment_plan,
         )
 
-        # Get AZs to try for this instance type
-        az_map = INSTANCE_AZS.get(instance_type, {})
         launched = False
 
-        for region in REGIONS:
-            azs = az_map.get(region, [])
+        for region in _regions_for_booking(booking):
+            ec2_client = boto3.client("ec2", region_name=region)
+            azs = _get_azs(ec2_client, region, instance_type)
             if not azs:
                 continue
 
-            ec2_client = boto3.client("ec2", region_name=region)
             ssm_client = boto3.client("ssm", region_name=region)
 
             # Resolve AMI
@@ -374,7 +528,7 @@ def handler(event, context):
                 continue
 
             for az in azs:
-                subnet = SUBNET_MAP.get(az)
+                subnet = _get_subnet(ec2_client, az)
                 if not subnet:
                     continue
 

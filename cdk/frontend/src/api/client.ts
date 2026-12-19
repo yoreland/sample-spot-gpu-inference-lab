@@ -4,6 +4,7 @@ import type {
   CreateDeploymentPlanRequest,
   DeploymentPlan,
   NotificationConfig,
+  RegionGroup,
   StatusResponse,
 } from '../types';
 
@@ -77,11 +78,12 @@ export async function getBooking(id: string): Promise<Booking> {
 
 export async function createBooking(
   deploymentPlanId: string,
+  regionGroups: RegionGroup[],
   confirmOverride?: boolean,
 ): Promise<Booking> {
   return request<Booking>('/bookings', {
     method: 'POST',
-    body: JSON.stringify({ deploymentPlan: deploymentPlanId, confirmOverride }),
+    body: JSON.stringify({ deploymentPlan: deploymentPlanId, regionGroups, confirmOverride }),
   });
 }
 

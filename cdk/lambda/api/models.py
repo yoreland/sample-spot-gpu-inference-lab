@@ -36,6 +36,8 @@ class Booking:
     instanceId: str = ""
     region: str = ""
     az: str = ""
+    # Region groups (us/ap/eu) the poller may launch in, chosen at booking time.
+    regionGroups: List[str] = field(default_factory=list)
     ssmCommandId: str = ""
     confirmOverride: bool = False
 

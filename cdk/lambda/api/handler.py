@@ -68,6 +68,21 @@ DEFAULT_PLAN_MODEL = "deepseek-ai/DeepSeek-V4-Flash"
 # Maximum accepted compose content size (512 KB).
 MAX_COMPOSE_BYTES = 512 * 1024
 
+# Region groups a booking may target, "group=r1,r2;group=r3". Must match the
+# capacity poller's REGION_GROUPS (both are set from the CDK stack).
+REGION_GROUPS = {}
+for _entry in os.environ.get(
+    "REGION_GROUPS",
+    "us=us-east-1,us-east-2,us-west-2;"
+    "ap=ap-northeast-1,ap-northeast-2,ap-south-1;"
+    "eu=eu-west-2,eu-north-1,eu-west-3",
+).split(";"):
+    if "=" in _entry:
+        _name, _regions = _entry.split("=", 1)
+        REGION_GROUPS[_name.strip()] = [r.strip() for r in _regions.split(",") if r.strip()]
+# Group used when a request omits regionGroups (the pre-region-group behaviour).
+DEFAULT_REGION_GROUPS = ["us"]
+
 dynamodb = boto3.resource("dynamodb")
 
 
@@ -127,6 +142,26 @@ def _invoke_deployer(instance_id: str, booking_id: str) -> None:
 # ─── Booking Handlers ───────────────────────────────────────────────────────
 
 
+def _parse_region_groups(value):
+    """Validate the optional regionGroups request field.
+
+    Returns (groups, None) on success or (None, error message). A missing field
+    means the default us group; when present it must be a non-empty list of
+    known group names. Duplicates are dropped, first-seen order is kept.
+    """
+    if value is None:
+        return list(DEFAULT_REGION_GROUPS), None
+    if not isinstance(value, list) or not value:
+        return None, "regionGroups must be a non-empty array"
+    groups = []
+    for item in value:
+        if not isinstance(item, str) or item not in REGION_GROUPS:
+            return None, f"Invalid region group: {item!r}"
+        if item not in groups:
+            groups.append(item)
+    return groups, None
+
+
 def create_booking(body: dict) -> dict:
     """Create a new booking request.
 
@@ -135,6 +170,13 @@ def create_booking(body: dict) -> dict:
     """
     deployment_plan_id = body.get("deploymentPlan", "")
     confirm_override = body.get("confirmOverride", False)
+
+    region_groups, error = _parse_region_groups(body.get("regionGroups"))
+    if error:
+        return _response(400, {
+            "error": error,
+            "allowedRegionGroups": list(REGION_GROUPS),
+        })
 
     # Validate deployment plan
     plan = get_plan(deployment_plan_id)
@@ -237,6 +279,7 @@ def create_booking(body: dict) -> dict:
             instanceId=reuse_instance_id,
             region=reuse_region,
             az=reuse_az,
+            regionGroups=region_groups,
         )
     else:
         booking = Booking(
@@ -244,6 +287,7 @@ def create_booking(body: dict) -> dict:
             deploymentPlan=deployment_plan_id,
             status=BookingStatus.POLLING.value,
             whitelistIps=body.get("whitelistIps", []),
+            regionGroups=region_groups,
         )
 
     table.put_item(Item=booking.to_dict())
@@ -503,7 +547,8 @@ def get_status() -> dict:
         "activeBookings": len(active_bookings),
         "bookings": active_bookings,
         "deploymentPlans": plans,
-        "regions": ["us-east-1", "us-east-2", "us-west-2"],
+        "regions": [r for regions in REGION_GROUPS.values() for r in regions],
+        "regionGroups": REGION_GROUPS,
     })
 
 
