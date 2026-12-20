@@ -66,11 +66,16 @@ npx cdk deploy
 Note the stack outputs printed at the end of `deploy` — you will use
 `FrontendBucketName`, `ComposeBucketName`, `ApiUrl`, and `CloudFrontDomain`.
 
-## 6. Configure the poller subnet map
+## 6. (Optional) Configure the poller subnet map
 
-The `poller` Lambda launches Spot instances into specific subnets per AZ. Set the
-`SUBNET_MAP_CONFIG` environment variable on the `tpot-booking-capacity-poller` function to
-your own VPC's AZ→subnet mapping (comma-separated `az=subnet-id` pairs):
+No action is needed if each region you launch in has a default VPC: the `poller` Lambda
+looks up the default VPC's default-for-az subnet of every AZ at runtime, and skips (and
+logs) any AZ that has none.
+
+Only if you want to launch into a **non-default VPC**, set the `SUBNET_MAP_CONFIG`
+environment variable on the `tpot-booking-capacity-poller` function to an AZ→subnet
+mapping (comma-separated `az=subnet-id` pairs). Listed AZs use your subnet; all other AZs
+still use the default VPC:
 
 ```bash
 aws lambda update-function-configuration \
@@ -78,8 +83,9 @@ aws lambda update-function-configuration \
   --environment "Variables={SUBNET_MAP_CONFIG='us-east-1a=subnet-aaaa,us-east-1c=subnet-bbbb,us-west-2a=subnet-cccc'}"
 ```
 
-If unset, the defaults hard-coded in `cdk/lambda/poller/handler.py` are used — override
-them for your account.
+Note that `--environment` replaces the function's whole variable set, so include the
+existing variables too, and that a later `cdk deploy` that changes the poller's environment
+resets it to the stack's values.
 
 ## 7. Provision the portal login credential
 

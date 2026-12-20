@@ -443,7 +443,7 @@
     <p>
       EventBridge 每分钟触发一次。它扫描处于 <code>polling</code> 状态的预约，并在第一个有容量的
       区域 / 可用区里直接启动一个 <strong>Spot GPU</strong> 实例（带 Spot 市场选项的
-      <code>RunInstances</code>），可用区到子网的映射来自 <code>SUBNET_MAP_CONFIG</code>。
+      <code>RunInstances</code>），子网默认取该可用区默认 VPC 的 default-for-az 子网，使用非默认 VPC 时可用可选的 <code>SUBNET_MAP_CONFIG</code> 覆盖。
       B300 / B200 / H200 走 <strong>直接启动（direct-launch）</strong> 路径（对于 B300 短暂的容量窗口，
       先探测再启动太慢）。成功后它用条件写把预约翻转为 <code>launching</code>（避免重复启动），
       并异步调用 deployer。
@@ -489,7 +489,7 @@
 
     <h2 id="further">上手 / 延伸阅读</h2>
     <ul>
-      <li><a href="../QUICKSTART.md">docs/QUICKSTART.md</a> — 部署上手指南（先构建前端、<code>cdk deploy</code>、设置 <code>SUBNET_MAP_CONFIG</code>、上传 SPA、配置飞书 webhook）。</li>
+      <li><a href="../QUICKSTART.md">docs/QUICKSTART.md</a> — 部署上手指南（先构建前端、<code>cdk deploy</code>、可选设置 <code>SUBNET_MAP_CONFIG</code>、上传 SPA、配置飞书 webhook）。</li>
       <li><a href="../TEARDOWN.md">docs/TEARDOWN.md</a> — 清理与成本治理指南。</li>
       <li><a href="../architecture/README.md">docs/architecture/README.md</a> — 权威架构文档（提交在库中的 Mermaid 图与组件走读）。</li>
       <li><a href="../architecture/architecture.drawio">docs/architecture/architecture.drawio</a> — 可编辑的 draw.io（diagrams.net）架构图源文件。</li>

@@ -8,7 +8,7 @@ describe('TpotBookingStack', () => {
   beforeAll(() => {
     const app = new cdk.App();
     const stack = new TpotBookingStack(app, 'TestStack', {
-      env: { account: '077090643075', region: 'us-east-1' },
+      env: { account: '123456789012', region: 'us-east-1' },
     });
     template = Template.fromStack(stack);
   });
@@ -76,7 +76,7 @@ describe('TpotBookingStack', () => {
 
   test('creates S3 bucket for frontend', () => {
     template.hasResourceProperties('AWS::S3::Bucket', {
-      BucketName: 'tpot-booking-frontend-077090643075-us-east-1',
+      BucketName: 'tpot-booking-frontend-123456789012-us-east-1',
     });
   });
 

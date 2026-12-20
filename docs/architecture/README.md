@@ -23,8 +23,8 @@ Lambda handlers under `cdk/lambda/`.
   - `TpotDeploymentPlanTable` — deployment plans.
 - **`poller` Lambda** — EventBridge triggers it every minute. It scans for bookings in
   `polling` state and directly launches a **Spot GPU** instance (`RunInstances` with Spot
-  market options) in the first region/AZ that has capacity, using an AZ→subnet map from
-  `SUBNET_MAP_CONFIG`. B300/B200/H200 use a **direct-launch** path (probe-then-launch is too
+  market options) in the first region/AZ that has capacity, into that AZ's default-VPC
+  default subnet (or the subnet given for it in the optional `SUBNET_MAP_CONFIG`). B300/B200/H200 use a **direct-launch** path (probe-then-launch is too
   slow for short B300 capacity windows). On success it flips the booking to `launching`
   (conditional write to avoid duplicate launches) and asynchronously invokes the deployer.
 - **`deployer` Lambda** — two-phase. Phase 1 (`deploy`, invoked by the poller) waits for

@@ -90,13 +90,29 @@ class PollerRegionsTest(unittest.TestCase):
             {"Error": {"Code": "UnauthorizedOperation", "Message": "x"}}, "DescribeInstanceTypeOfferings")
         self.assertEqual(poller._get_azs(broken, "us-east-1", "p6-b300.48xlarge"), ["us-east-1a"])
 
-    def test_subnet_prefers_static_map_then_default_subnet(self):
+    def test_no_subnet_map_config_means_empty_map(self):
+        self.assertEqual(poller._load_subnet_map(""), {})
+        self.assertEqual(poller.SUBNET_MAP, {})  # SUBNET_MAP_CONFIG is unset in tests
+
+    def test_us_az_uses_default_vpc_without_config(self):
         poller._SUBNET_CACHE.clear()
         ec2 = mock.Mock()
-        self.assertEqual(poller._get_subnet(ec2, "us-east-1a"), poller.SUBNET_MAP["us-east-1a"])
-        ec2.describe_subnets.assert_not_called()
+        ec2.describe_subnets.return_value = {"Subnets": [{"SubnetId": "subnet-default1a"}]}
+        self.assertEqual(poller._get_subnet(ec2, "us-east-1a"), "subnet-default1a")
+        filters = ec2.describe_subnets.call_args.kwargs["Filters"]
+        self.assertIn({"Name": "availability-zone", "Values": ["us-east-1a"]}, filters)
+        self.assertIn({"Name": "default-for-az", "Values": ["true"]}, filters)
         ec2.describe_subnets.return_value = {"Subnets": []}
         self.assertEqual(poller._get_subnet(ec2, "eu-west-2d"), "")
+
+    def test_subnet_map_config_takes_priority(self):
+        poller._SUBNET_CACHE.clear()
+        parsed = poller._load_subnet_map(" us-east-1a = subnet-aaa ,us-west-2b=subnet-bbb,bad,x=")
+        self.assertEqual(parsed, {"us-east-1a": "subnet-aaa", "us-west-2b": "subnet-bbb"})
+        ec2 = mock.Mock()
+        with mock.patch.object(poller, "SUBNET_MAP", parsed):
+            self.assertEqual(poller._get_subnet(ec2, "us-east-1a"), "subnet-aaa")
+        ec2.describe_subnets.assert_not_called()
 
     def test_security_group_created_when_missing(self):
         ec2 = mock.Mock()

@@ -53,36 +53,21 @@ DLAMI_SSM_PARAM = (
 )
 ROOT_VOLUME_GB = 200
 
-# Subnet mapping loaded from environment or SSM at runtime.
-# Format: comma-separated "az=subnet-id" pairs in SUBNET_MAP_CONFIG env var.
-# Falls back to defaults if not configured.
-_SUBNET_MAP_RAW = os.environ.get("SUBNET_MAP_CONFIG", "")
-
-
-def _load_subnet_map() -> dict:
-    """Load subnet mapping from env config or return defaults."""
-    if _SUBNET_MAP_RAW:
-        result = {}
-        for entry in _SUBNET_MAP_RAW.split(","):
-            if "=" in entry:
-                az, subnet = entry.split("=", 1)
+# Optional AZ -> subnet overrides, for AZs that should not use the default VPC.
+# Format: comma-separated "az=subnet-id" pairs in the SUBNET_MAP_CONFIG env var.
+# AZs not listed use the default VPC's default-for-az subnet (see _get_subnet).
+def _load_subnet_map(raw: str) -> dict:
+    """Parse SUBNET_MAP_CONFIG into {az: subnet_id}; empty when unset."""
+    result = {}
+    for entry in raw.split(","):
+        if "=" in entry:
+            az, subnet = entry.split("=", 1)
+            if az.strip() and subnet.strip():
                 result[az.strip()] = subnet.strip()
-        return result
-    # Default mapping (override via SUBNET_MAP_CONFIG env var)
-    return {
-        "us-east-1a": "subnet-0ae36a5845b616649",
-        "us-east-1c": "subnet-0519fb0c779ad92c7",
-        "us-east-2a": "subnet-09bfc4e5573173d64",
-        "us-east-2b": "subnet-0c900c1611bf34e49",
-        "us-east-2c": "subnet-087bce7226890195e",
-        "us-west-2a": "subnet-0570e1b3d4cabf650",
-        "us-west-2b": "subnet-020aa087d32834a04",
-        "us-west-2c": "subnet-08a022641b49f4630",
-        "us-west-2d": "subnet-03f3fa89ad241fbbb",
-    }
+    return result
 
 
-SUBNET_MAP = _load_subnet_map()
+SUBNET_MAP = _load_subnet_map(os.environ.get("SUBNET_MAP_CONFIG", ""))
 
 # Max spot prices per instance type
 MAX_PRICES = {
@@ -189,7 +174,7 @@ def _get_azs(ec2_client, region: str, instance_type: str) -> list:
 
 
 def _get_subnet(ec2_client, az: str) -> str:
-    """Subnet for an AZ: SUBNET_MAP first, else the default-VPC default subnet."""
+    """Subnet for an AZ: SUBNET_MAP_CONFIG override first, else the default-VPC default subnet."""
     if az in SUBNET_MAP:
         return SUBNET_MAP[az]
     cached = _SUBNET_CACHE.get(az)
