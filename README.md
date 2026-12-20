@@ -154,15 +154,16 @@ sample-spot-gpu-inference-lab/
   `npm i -g aws-cdk ts-node`
 - Your **account id and region** supplied via CDK context (`-c account=... -c region=...`)
   or `CDK_DEFAULT_ACCOUNT` / `CDK_DEFAULT_REGION`.
-- A **subnet map** for the poller (AZ → subnet id), supplied via the `SUBNET_MAP_CONFIG`
-  environment variable on the poller Lambda.
+- A **default VPC** (with its default subnets) in each region you want to launch in. The
+  poller uses the default-for-az subnet of each AZ. Only if you launch into a non-default
+  VPC do you need the optional `SUBNET_MAP_CONFIG` override on the poller Lambda.
 
 ---
 
 ## Quickstart
 
-Full step-by-step deploy instructions (build the frontend first, `cdk deploy`, set
-`SUBNET_MAP_CONFIG`, upload the SPA, configure the Feishu webhook) are in
+Full step-by-step deploy instructions (build the frontend first, `cdk deploy`, optionally
+set `SUBNET_MAP_CONFIG`, upload the SPA, configure the Feishu webhook) are in
 **[docs/QUICKSTART.md](docs/QUICKSTART.md)**.
 
 To change SGLang docker-compose topologies **without** a redeploy, see
@@ -185,11 +186,13 @@ Nothing sensitive is baked into this sample. Everything environment-specific is
 operator-provided and overridable:
 
 - **Account id & region** — pass via CDK context (`-c account=<ID> -c region=<REGION>`) or
-  the `CDK_DEFAULT_ACCOUNT` / `CDK_DEFAULT_REGION` environment variables. `bin/app.ts`
-  carries a fallback value for reference only; override it for your account.
-- **Subnets** — the poller reads an AZ→subnet map from the `SUBNET_MAP_CONFIG` environment
-  variable (comma-separated `az=subnet-id` pairs). The values in `lambda/poller/handler.py`
-  are defaults you are expected to override for your VPC.
+  the `CDK_DEFAULT_ACCOUNT` / `CDK_DEFAULT_REGION` environment variables (the CDK CLI sets
+  `CDK_DEFAULT_ACCOUNT` from your credentials). No account id is hard-coded.
+- **Subnets** — by default the poller launches into each AZ's default-for-az subnet of the
+  default VPC, looked up at runtime; AZs without one are skipped and logged. To use a
+  non-default VPC, set the optional `SUBNET_MAP_CONFIG` environment variable on the poller
+  (comma-separated `az=subnet-id` pairs); listed AZs use it, all others keep the default VPC.
+  No subnet ids are hard-coded.
 - **Resource names** (instance profile, security group, IAM role, script bucket) are set in
   the CDK stack and can be renamed to fit your naming conventions.
 - **Feishu (Lark) webhook** — **not** stored in code. It is configured at runtime through
